@@ -1,0 +1,186 @@
+import { atom, read, update } from 'claude-code'
+import type { AgentInfo, EngineInterface, Register } from 'claude-code'
+
+import type { AgentRowData } from '../types'
+
+const PANE = 'agent-progress'
+const TITLE = 'Agents'
+const CMD = 'agent-progress'
+const agents = atom({ plugin: 'agent-progress', key: 'agents' } as const, [], { shape: 'agents-3' })
+const main = atom({ plugin: 'agent-progress', key: 'main' } as const, null, { shape: 'main-1' })
+const sessionUsd = atom({ plugin: 'agent-progress', key: 'sessionUsd' } as const, null, { shape: 'usd-1' })
+
+// "claude-opus-5-5[1m]" -> "Opus 5.5", "claude-opus-4-20250514" -> "Opus 4"; unknown ids pass through.
+export const modelName = (id?: string) => {
+  if (!id) return ''
+  const m = /claude-([a-z]+)-(\d+)(?:-(\d{1,2})(?!\d))?(?:-\d{8})?/i.exec(id)
+  if (!m || !m[1] || !m[2]) return id
+  return `${m[1][0]!.toUpperCase()}${m[1].slice(1)} ${m[2]}${m[3] ? `.${m[3]}` : ''}`
+}
+const effortName = (e?: string | number) =>
+  e === undefined ? '' : typeof e === 'number' ? `effort ${e}` : e[0]!.toUpperCase() + e.slice(1)
+const modelLine = (model?: string, effort?: string | number) =>
+  [modelName(model), effortName(effort)].filter(Boolean).join(' ')
+
+// Pastel neon palette; each agent keeps one color by hashing its id.
+const NEON = ['#ff9ff3', '#7efff5', '#b8ff9f', '#fff59d', '#ffb38a', '#c3a6ff', '#8ad8ff', '#ff8fab']
+const colorOf = (id: string) =>
+  NEON[[...id].reduce((h, c) => (h * 31 + c.charCodeAt(0)) >>> 0, 7) % NEON.length]
+
+const TYPE_ICON: Record<string, string> = {
+  Explore: '🔍', Plan: '🗺️', 'general-purpose': '🤖', review: '🧐', 'claude-code-guide': '📘',
+  'web-fetch': '🌐', teammate: '🤝', antdv: '🐜', 'statusline-setup': '📟', claude: '✨',
+}
+const STATUS_ICON: Record<string, string> = {
+  pending: '⏳', running: '⚡', waiting: '💤', idle: '💤', completed: '✅', failed: '❌', killed: '🛑',
+}
+
+const toRow = (a: AgentInfo, all: AgentInfo[]): AgentRowData => {
+  let depth = 0
+  for (let p = a.parentId; p && depth < 5; p = all.find(x => x.id === p)?.parentId) depth++
+  return {
+    id: a.id, type: a.type, description: a.description, label: a.label.split('\n')[0] ?? '',
+    status: a.status, model: a.lastRequest?.model ?? a.model, effort: a.lastRequest?.effort ?? a.effort,
+    startTime: a.startTime, tokenCount: a.tokenCount,
+    contextWindowSize: a.contextWindowSize, usd: a.cost?.usd, depth,
+  }
+}
+
+// Bar = share of the agent's context window used; no exact "% done" exists in the API.
+const bar = (ratio: number, width = 16) => {
+  const n = Math.round(Math.min(1, Math.max(0, ratio)) * width)
+  return '█'.repeat(n) + '░'.repeat(width - n)
+}
+const fmtTime = (ms: number) => {
+  const s = Math.max(0, Math.floor(ms / 1000))
+  return s < 60 ? `${s}s` : `${Math.floor(s / 60)}m${String(s % 60).padStart(2, '0')}s`
+}
+const fmtTok = (n: number) => (n >= 1000 ? `${(n / 1000).toFixed(1)}k` : String(n))
+const fmtUsd = (n?: number) => (n === undefined ? '–' : `$${n.toFixed(n < 1 ? 3 : 2)}`)
+const isLive = (s: string) => s === 'running' || s === 'pending' || s === 'waiting'
+
+// The API gives no end time, so stamp it the first time an agent is seen finished and keep it.
+export const withEndTimes = (old: readonly AgentRowData[], rows: AgentRowData[], now: number) =>
+  rows.map(r => {
+    if (isLive(r.status)) return r
+    return { ...r, endTime: old.find(o => o.id === r.id)?.endTime ?? now }
+  })
+
+const toggle = async ($: EngineInterface) => {
+  if ((await $.ui.panes()).some(p => p.id === PANE)) {
+    await $.ui.close({ id: PANE })
+    return 'Agents pane closed.'
+  }
+  const r = await $.ui.open({ id: PANE, title: TITLE })
+  return r.isPlaced ? 'Agents pane opened.' : `Agents pane not shown: ${JSON.stringify(r)}`
+}
+
+// The button: live count, press toggles the pane.
+const toggleButton = async ($: EngineInterface, e: Parameters<EngineInterface['ui']['resolve']>[0]) => {
+  const { Button, Text } = $.ui.resolve(e)
+  const list = await read($, agents)
+  const live = list.filter(a => isLive(a.status)).length
+  return (
+    <Button key="agent-progress-toggle" onPress={async () => void (await toggle($))}>
+      <Text color="#7efff5">🛰️ {list.length}</Text>
+      {live > 0 && <Text color="#ff9ff3"> ⚡{live}</Text>}
+    </Button>
+  )
+}
+
+export const register: Register = on => {
+  on('session.start', async ($, e, next) => {
+    const refresh = async () => {
+      const all = await $.agent.list()
+      const now = await $.clock.now()
+      // Only write when something changed, so an idle pane does not redraw.
+      await update($, agents, old => {
+        const rows = withEndTimes(old, all.map(a => toRow(a, all)), now)
+        return JSON.stringify(old) === JSON.stringify(rows) ? old : rows
+      })
+      const usd = (await $.session.usage()).cost?.usd ?? null
+      await update($, sessionUsd, old => (old === usd ? old : usd))
+    }
+    await $.command.register({ name: CMD, description: 'Toggle the pane of agent/subagent progress and cost' })
+    void $.ui.open({ id: PANE, title: TITLE })
+    $.clock.every(2000, () => void refresh())
+    const model = await $.session.model()
+    await update($, main, old => old ?? { model })
+    return next(e)
+  })
+
+  // The main loop's steps (no agentId) carry the model and effort actually sent.
+  on('turn.step', async function* ($, e, next) {
+    if (!e.agentId) {
+      const now = { model: e.model, effort: e.effort }
+      await update($, main, old =>
+        old?.model === now.model && old?.effort === now.effort ? old : now,
+      )
+    }
+    return yield* next(e)
+  })
+
+  on('command.run', { command: CMD }, async $ => ({ text: await toggle($) }))
+
+  // Our own band row: the fallback when the list hook below is refused.
+  on('ui.render', { component: 'AbovePrompt' }, async ($, e, next) =>
+    e.props.hasSurvey ? next(e) : toggleButton($, e),
+  )
+
+  // Move the button to the right end of the band (after the other mods' rows, e.g. "Details").
+  on('ui.render', { component: 'AbovePromptList' }, async ($, e, next) => {
+    if (e.props.hasSurvey || e.props.isCollapsed) return next(e)
+    const others = e.props.rows.filter(r => r.plugin !== 'agent-progress')
+    if (others.length === e.props.rows.length) return next(e)
+    const { Box } = $.ui.resolve(e)
+    return (
+      <Box flexDirection="row" alignItems="center">
+        <Box flexDirection="column" flexGrow={1}>
+          {await next({ ...e, props: { ...e.props, rows: others } })}
+        </Box>
+        {await toggleButton($, e)}
+      </Box>
+    )
+  })
+
+  on('ui.render', { component: 'Pane', requestId: PANE }, async ($, e) => {
+    const { Box, Text } = $.ui.resolve(e)
+    const list = await read($, agents)
+    const mainInfo = await read($, main)
+    const now = await $.clock.now()
+    const usd = await read($, sessionUsd)
+    const agentUsd = list.reduce((s, a) => s + (a.usd ?? 0), 0)
+    const live = list.filter(a => isLive(a.status)).length
+
+    return (
+      <Box flexDirection="column" gap={1}>
+        <Box flexDirection="column">
+          {mainInfo && (
+            <Text bold color="#c3a6ff">🧠 Main · {modelLine(mainInfo.model, mainInfo.effort)}</Text>
+          )}
+          <Text bold color="#7efff5">🛰️ {list.length} agent · {live} đang chạy</Text>
+          <Text color="#fff59d">💰 Session {fmtUsd(usd ?? undefined)} · agents {fmtUsd(agentUsd)}</Text>
+        </Box>
+        {list.length === 0 && <Text dimColor>Chưa có subagent nào.</Text>}
+        {list.map(a => {
+          const c = colorOf(a.id)
+          const ratio = a.contextWindowSize ? a.tokenCount / a.contextWindowSize : 0
+          return (
+            <Box flexDirection="column" borderStyle="round" borderColor={c} paddingX={1} marginLeft={a.depth * 2}>
+              <Text color={c} bold>
+                {TYPE_ICON[a.type] ?? '🧩'} {a.description || a.type} {STATUS_ICON[a.status] ?? '•'}
+              </Text>
+              <Text dimColor>
+                {a.type} · ⏱ {fmtTime((a.endTime ?? now) - a.startTime)}
+              </Text>
+              {a.model && <Text color={c}>🧠 {modelLine(a.model, a.effort)}</Text>}
+              {isLive(a.status) && a.label !== '' && <Text>💬 {a.label}</Text>}
+              <Text color={c}>{bar(ratio)} {fmtTok(a.tokenCount)} tok</Text>
+              <Text color="#fff59d">💰 {fmtUsd(a.usd)}</Text>
+            </Box>
+          )
+        })}
+      </Box>
+    )
+  })
+}
