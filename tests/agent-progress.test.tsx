@@ -72,3 +72,29 @@ test('the band button opens the pane, then closes it', async ($, on) => {
   expect(isOpen).toBe(false)
   await ui.unmount()
 })
+
+test('a pane open behind another tab is raised, not closed', async ($, on) => {
+  let opens = 0
+  let closes = 0
+  on('ui.panes', () => ({ value: [{ id: 'agent-progress', title: 'Agents', isShown: false, isFocused: false, isPlaced: true }] }))
+  on('ui.open', () => {
+    opens++
+    return { value: { isPlaced: true } }
+  })
+  on('ui.close', () => {
+    closes++
+    return { value: undefined }
+  })
+
+  const ui = await $.ui.mount({
+    plugin: 'agent-progress',
+    component: 'AbovePrompt',
+    surface: 'desktop',
+    props: { hasSurvey: false, isCollapsed: false },
+  } as never)
+
+  await ui.press({ key: 'agent-progress-toggle' })
+  expect(opens).toBe(1)
+  expect(closes).toBe(0)
+  await ui.unmount()
+})

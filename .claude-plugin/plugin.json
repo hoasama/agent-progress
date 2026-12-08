@@ -1,1 +1,1 @@
-{ "name": "agent-progress", "version": "0.1.0", "description": "Pane showing each agent/subagent's progress, tokens and cost in pastel-neon colors", "types": "./types/index.d.ts" }
+{ "name": "agent-progress", "version": "0.1.1", "description": "Pane showing each agent/subagent's progress, tokens and cost in pastel-neon colors", "types": "./types/index.d.ts" }

@@ -67,11 +67,13 @@ export const withEndTimes = (old: readonly AgentRowData[], rows: AgentRowData[],
   })
 
 const toggle = async ($: EngineInterface) => {
-  if ((await $.ui.panes()).some(p => p.id === PANE)) {
+  // Close only a pane the person can see; one open behind another tab, or unplaced, is raised instead.
+  const pane = (await $.ui.panes()).find(p => p.id === PANE)
+  if (pane?.isShown && pane.isPlaced) {
     await $.ui.close({ id: PANE })
     return 'Agents pane closed.'
   }
-  const r = await $.ui.open({ id: PANE, title: TITLE })
+  const r = await $.ui.open({ id: PANE, title: TITLE, focus: true })
   return r.isPlaced ? 'Agents pane opened.' : `Agents pane not shown: ${JSON.stringify(r)}`
 }
 
