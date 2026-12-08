@@ -1,14 +1,15 @@
 import { atom, read, update } from 'claude-code'
 import type { AgentInfo, EngineInterface, Register } from 'claude-code'
 
-import type { AgentRowData } from '../types'
+import type { AgentRowData, SessionData } from '../types'
 
 const PANE = 'agent-progress'
 const TITLE = 'Agents'
 const CMD = 'agent-progress'
 const agents = atom({ plugin: 'agent-progress', key: 'agents' } as const, [], { shape: 'agents-3' })
 const main = atom({ plugin: 'agent-progress', key: 'main' } as const, null, { shape: 'main-1' })
-const sessionUsd = atom({ plugin: 'agent-progress', key: 'sessionUsd' } as const, null, { shape: 'usd-1' })
+const session = atom({ plugin: 'agent-progress', key: 'session' } as const, {}, { shape: 'session-1' })
+const mainRun = atom({ plugin: 'agent-progress', key: 'mainRun' } as const, {}, { shape: 'run-1' })
 
 // "claude-opus-5-5[1m]" -> "Opus 5.5", "claude-opus-4-20250514" -> "Opus 4"; unknown ids pass through.
 export const modelName = (id?: string) => {
@@ -55,7 +56,13 @@ const fmtTime = (ms: number) => {
   const s = Math.max(0, Math.floor(ms / 1000))
   return s < 60 ? `${s}s` : `${Math.floor(s / 60)}m${String(s % 60).padStart(2, '0')}s`
 }
-const fmtTok = (n: number) => (n >= 1000 ? `${(n / 1000).toFixed(1)}k` : String(n))
+// 242700 -> "242.7k", 200000 -> "200k", 1000000 -> "1M"
+export const fmtTok = (n: number) => {
+  const [v, unit] = n >= 1e6 ? [n / 1e6, 'M'] : n >= 1000 ? [n / 1000, 'k'] : [n, '']
+  return `${unit ? v.toFixed(1).replace(/\.0$/, '') : v}${unit}`
+}
+const contextLine = (used: number, window?: number) =>
+  `context ${fmtTok(used)}${window ? ` / ${fmtTok(window)}` : ''}`
 const fmtUsd = (n?: number) => (n === undefined ? '–' : `$${n.toFixed(n < 1 ? 3 : 2)}`)
 const isLive = (s: string) => s === 'running' || s === 'pending' || s === 'waiting'
 
@@ -90,6 +97,9 @@ const toggleButton = async ($: EngineInterface, e: Parameters<EngineInterface['u
   )
 }
 
+// shortcut: module state, reset by a reload mid-turn; only decides whether the 2 s refresh redraws timers.
+let isMainRunning = false
+
 export const register: Register = on => {
   on('session.start', async ($, e, next) => {
     const refresh = async () => {
@@ -100,8 +110,13 @@ export const register: Register = on => {
         const rows = withEndTimes(old, all.map(a => toRow(a, all)), now)
         return JSON.stringify(old) === JSON.stringify(rows) ? old : rows
       })
-      const usd = (await $.session.usage()).cost?.usd ?? null
-      await update($, sessionUsd, old => (old === usd ? old : usd))
+      const usage = await $.session.usage()
+      const isBusy = isMainRunning || all.some(a => isLive(a.status))
+      const snap: SessionData = {
+        usd: usage.cost?.usd, tokens: usage.context.tokens, window: usage.context.window,
+        ...(isBusy ? { at: now } : {}),
+      }
+      await update($, session, old => (JSON.stringify(old) === JSON.stringify(snap) ? old : snap))
     }
     await $.command.register({ name: CMD, description: 'Toggle the pane of agent/subagent progress and cost' })
     void $.ui.open({ id: PANE, title: TITLE })
@@ -120,6 +135,30 @@ export const register: Register = on => {
       )
     }
     return yield* next(e)
+  })
+
+  // The main conversation's turn: when it started and ended, and the tool it is on.
+  on('turn.start', async ($, e, next) => {
+    if (!e.agentId) {
+      isMainRunning = true
+      const now = await $.clock.now()
+      await update($, mainRun, () => ({ turnStart: now }))
+    }
+    return next(e)
+  })
+
+  on('tool.call', async ($, e, next) => {
+    if (!e.agentId) await update($, mainRun, old => ({ ...old, tool: e.tool }))
+    return next(e)
+  })
+
+  on('turn.complete', async ($, e, next) => {
+    if (!e.agentId) {
+      isMainRunning = false
+      const now = await $.clock.now()
+      await update($, mainRun, old => ({ turnStart: old.turnStart, turnEnd: now }))
+    }
+    return next(e)
   })
 
   on('command.run', { command: CMD }, async $ => ({ text: await toggle($) }))
@@ -149,20 +188,35 @@ export const register: Register = on => {
     const { Box, Text } = $.ui.resolve(e)
     const list = await read($, agents)
     const mainInfo = await read($, main)
-    const now = await $.clock.now()
-    const usd = await read($, sessionUsd)
-    const agentUsd = list.reduce((s, a) => s + (a.usd ?? 0), 0)
+    const s = await read($, session)
+    const run = await read($, mainRun)
+    const now = s.at ?? (await $.clock.now())
+    const agentUsd = list.reduce((sum, a) => sum + (a.usd ?? 0), 0)
     const live = list.filter(a => isLive(a.status)).length
+    const isRunning = run.turnStart !== undefined && run.turnEnd === undefined
+    const M = '#c3a6ff'
 
     return (
       <Box flexDirection="column" gap={1}>
-        <Box flexDirection="column">
-          {mainInfo && (
-            <Text bold color="#c3a6ff">🧠 Main · {modelLine(mainInfo.model, mainInfo.effort)}</Text>
+        <Box flexDirection="column" borderStyle="round" borderColor={M} paddingX={1}>
+          <Text bold color={M}>
+            🧠 Main{mainInfo ? ` · ${modelLine(mainInfo.model, mainInfo.effort)}` : ''}{' '}
+            {run.turnStart === undefined ? '💤' : isRunning ? '⚡' : '✅'}
+          </Text>
+          {run.turnStart !== undefined && (
+            <Text dimColor>
+              ⏱ lượt này {fmtTime((run.turnEnd ?? now) - run.turnStart)}
+              {isRunning && run.tool ? ` · 🔧 ${run.tool}` : ''}
+            </Text>
           )}
-          <Text bold color="#7efff5">🛰️ {list.length} agent · {live} đang chạy</Text>
-          <Text color="#fff59d">💰 Session {fmtUsd(usd ?? undefined)} · agents {fmtUsd(agentUsd)}</Text>
+          {s.tokens !== undefined && s.window ? (
+            <Text color={M}>{bar(s.tokens / s.window)} {contextLine(s.tokens, s.window)}</Text>
+          ) : null}
+          <Text color="#fff59d">💰 Session {fmtUsd(s.usd)}</Text>
         </Box>
+        <Text bold color="#7efff5">
+          🛰️ {list.length} agent · {live} đang chạy · 💰 agents {fmtUsd(agentUsd)}
+        </Text>
         {list.length === 0 && <Text dimColor>Chưa có subagent nào.</Text>}
         {list.map(a => {
           const c = colorOf(a.id)
@@ -177,7 +231,7 @@ export const register: Register = on => {
               </Text>
               {a.model && <Text color={c}>🧠 {modelLine(a.model, a.effort)}</Text>}
               {isLive(a.status) && a.label !== '' && <Text>💬 {a.label}</Text>}
-              <Text color={c}>{bar(ratio)} {fmtTok(a.tokenCount)} tok</Text>
+              <Text color={c}>{bar(ratio)} {contextLine(a.tokenCount, a.contextWindowSize)}</Text>
               <Text color="#fff59d">💰 {fmtUsd(a.usd)}</Text>
             </Box>
           )
