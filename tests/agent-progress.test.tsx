@@ -1,6 +1,6 @@
 import { expect, test } from 'claude-code/testing'
 
-import { fmtTok, modelName, withEndTimes } from '../hooks/register'
+import { fmtTok, fmtUsd, modelName, withEndTimes } from '../hooks/register'
 import type { AgentRowData } from '../types'
 
 test('model ids read as short names', async () => {
@@ -121,12 +121,72 @@ test('the Main card shows the running turn and its tool, then done', async ($, o
   await $.tool.call({ tool: 'Bash', command: 'ls' } as never)
 
   let ui = await $.ui.mount(PANE as never)
-  expect((await ui.find({ type: 'Text', text: /🧠 Main/ }))?.text).toContain('⚡')
-  expect((await ui.find({ type: 'Text', text: /lượt này/ }))?.text).toContain('🔧 Bash')
+  expect(await mainLine(ui)).toContain('⚡')
+  expect(await mainLine(ui)).toContain('🔧 Bash')
   await ui.unmount()
 
   await $.turn.complete({ turnId: 't1', answer: 'ok', durationMs: 1, isAborted: false, reason: 'answer' } as never)
   ui = await $.ui.mount(PANE as never)
-  expect((await ui.find({ type: 'Text', text: /🧠 Main/ }))?.text).toContain('✅')
+  expect(await mainLine(ui)).toContain('✅')
+  await ui.unmount()
+})
+
+// The whole first line of the pane (findAll also returns its nested parts).
+const mainLine = async (ui: { findAll: (q: { type: string; text: RegExp }) => Promise<{ text: string }[]> }) =>
+  (await ui.findAll({ type: 'Text', text: /^🧠/ })).map(t => t.text).sort((a, b) => b.length - a.length)[0]
+
+test('cost reads short', async () => {
+  expect(fmtUsd(undefined)).toBe('–')
+  expect(fmtUsd(0)).toBe('$0')
+  expect(fmtUsd(0.004)).toBe('<$0.01')
+  expect(fmtUsd(9.844)).toBe('$9.84')
+})
+
+test('a new session leaves the pane closed', async ($, on) => {
+  let opens = 0
+  on('command.register', () => ({ value: { command: 'agent-progress' } }))
+  on('session.model', () => ({ value: 'claude-opus-5-5' }))
+  on('clock.every', () => ({ value: undefined }) as never)
+  on('ui.open', () => {
+    opens++
+    return { value: { isPlaced: true } }
+  })
+  on('session.start', (_, e) => ({ cwd: e.cwd }))
+
+  await $.session.start({ cwd: '/', surface: 'desktop', isInteractive: true })
+  expect(opens).toBe(0)
+})
+
+test('a running agent is one row plus what it does; a finished one folds into the summary', async ($, on) => {
+  const agent = {
+    id: 'a1', type: 'Explore', description: 'List files', label: 'Reading README', status: 'running',
+    taskStatus: 'running', kind: 'local_agent', startTime: 1000, cwd: '/', model: 'claude-haiku-4-5',
+    contextWindowSize: 200000, tokenCount: 12300, tokenSamples: [], hasRow: false, cost: { usd: 0.012 },
+  }
+  const finished = { ...agent, id: 'a2', description: 'Old job', status: 'completed', taskStatus: 'completed' }
+  on('command.register', () => ({ value: { command: 'agent-progress' } }))
+  on('session.model', () => ({ value: 'claude-opus-5-5' }))
+  on('clock.every', () => ({ value: undefined }) as never)
+  on('clock.now', () => ({ value: 17000 }))
+  on('agent.list', () => ({ value: [agent, finished] }) as never)
+  on('session.usage', () => ({ value: { startedAt: 0, context: { tokens: 1, window: 2 }, rateLimits: [] } }) as never)
+  on('session.start', (_, e) => ({ cwd: e.cwd }))
+
+  await $.session.start({ cwd: '/', surface: 'desktop', isInteractive: true })
+  for (let i = 0; i < 20; i++) await Promise.resolve()
+
+  const ui = await $.ui.mount(PANE as never)
+  // findAll also returns the nested ▌ Text alone; keep the whole rows.
+  const rows = (await ui.findAll({ type: 'Text', text: /^▌/ })).filter(t => t.text.trim().length > 1)
+  expect(rows.length).toBe(1)
+  expect(rows[0]?.text).toContain('List files')
+  expect(rows[0]?.text).toContain('⏱ 16s')
+  expect(rows[0]?.text).toContain('Haiku 4.5')
+  expect(rows[0]?.text).toContain('12.3k')
+  expect(rows[0]?.text).toContain('Reading README')
+  expect(rows[0]?.text).not.toContain('█')
+  expect(rows[0]?.text).not.toContain('$')
+  expect(await ui.find({ type: 'Text', text: /Old job/ })).toBe(undefined)
+  expect((await ui.find({ type: 'Text', text: /đang chạy/ }))?.text).toContain('✅ 1 xong')
   await ui.unmount()
 })

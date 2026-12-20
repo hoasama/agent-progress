@@ -47,11 +47,6 @@ const toRow = (a: AgentInfo, all: AgentInfo[]): AgentRowData => {
   }
 }
 
-// Bar = share of the agent's context window used; no exact "% done" exists in the API.
-const bar = (ratio: number, width = 16) => {
-  const n = Math.round(Math.min(1, Math.max(0, ratio)) * width)
-  return '█'.repeat(n) + '░'.repeat(width - n)
-}
 const fmtTime = (ms: number) => {
   const s = Math.max(0, Math.floor(ms / 1000))
   return s < 60 ? `${s}s` : `${Math.floor(s / 60)}m${String(s % 60).padStart(2, '0')}s`
@@ -63,7 +58,8 @@ export const fmtTok = (n: number) => {
 }
 const contextLine = (used: number, window?: number) =>
   `context ${fmtTok(used)}${window ? ` / ${fmtTok(window)}` : ''}`
-const fmtUsd = (n?: number) => (n === undefined ? '–' : `$${n.toFixed(n < 1 ? 3 : 2)}`)
+export const fmtUsd = (n?: number) =>
+  n === undefined ? '–' : n === 0 ? '$0' : n < 0.01 ? '<$0.01' : `$${n.toFixed(2)}`
 const isLive = (s: string) => s === 'running' || s === 'pending' || s === 'waiting'
 
 // The API gives no end time, so stamp it the first time an agent is seen finished and keep it.
@@ -119,8 +115,9 @@ export const register: Register = on => {
       await update($, session, old => (JSON.stringify(old) === JSON.stringify(snap) ? old : snap))
     }
     await $.command.register({ name: CMD, description: 'Toggle the pane of agent/subagent progress and cost' })
-    void $.ui.open({ id: PANE, title: TITLE })
-    $.clock.every(2000, () => void refresh())
+    // The pane stays closed until the 🛰️ button (or /agent-progress) opens it.
+    // A failed tick only skips one redraw; the next one 2 s later tries again.
+    $.clock.every(2000, () => void refresh().catch(() => undefined))
     const model = await $.session.model()
     await update($, main, old => old ?? { model })
     return next(e)
@@ -193,49 +190,59 @@ export const register: Register = on => {
     const now = s.at ?? (await $.clock.now())
     const agentUsd = list.reduce((sum, a) => sum + (a.usd ?? 0), 0)
     const live = list.filter(a => isLive(a.status)).length
+    // Finished agents fold into the summary line; only running and failed ones get a row.
+    const done = list.filter(a => a.status === 'completed').length
+    const shown = list.filter(a => a.status !== 'completed')
     const isRunning = run.turnStart !== undefined && run.turnEnd === undefined
+    const mainModel = mainInfo ? modelLine(mainInfo.model, mainInfo.effort) : ''
     const M = '#c3a6ff'
+    const Y = '#fff59d'
 
     return (
       <Box flexDirection="column" gap={1}>
-        <Box flexDirection="column" borderStyle="round" borderColor={M} paddingX={1}>
-          <Text bold color={M}>
-            🧠 Main{mainInfo ? ` · ${modelLine(mainInfo.model, mainInfo.effort)}` : ''}{' '}
+        <Box flexDirection="column">
+          <Text wrap="truncate-end">
+            <Text bold color={M}>🧠 {mainModel || 'Main'}</Text>{' '}
             {run.turnStart === undefined ? '💤' : isRunning ? '⚡' : '✅'}
-          </Text>
-          {run.turnStart !== undefined && (
-            <Text dimColor>
-              ⏱ lượt này {fmtTime((run.turnEnd ?? now) - run.turnStart)}
-              {isRunning && run.tool ? ` · 🔧 ${run.tool}` : ''}
-            </Text>
-          )}
-          {s.tokens !== undefined && s.window ? (
-            <Text color={M}>{bar(s.tokens / s.window)} {contextLine(s.tokens, s.window)}</Text>
-          ) : null}
-          <Text color="#fff59d">💰 Session {fmtUsd(s.usd)}</Text>
-        </Box>
-        <Text bold color="#7efff5">
-          🛰️ {list.length} agent · {live} đang chạy · 💰 agents {fmtUsd(agentUsd)}
-        </Text>
-        {list.length === 0 && <Text dimColor>Chưa có subagent nào.</Text>}
-        {list.map(a => {
-          const c = colorOf(a.id)
-          const ratio = a.contextWindowSize ? a.tokenCount / a.contextWindowSize : 0
-          return (
-            <Box flexDirection="column" borderStyle="round" borderColor={c} paddingX={1} marginLeft={a.depth * 2}>
-              <Text color={c} bold>
-                {TYPE_ICON[a.type] ?? '🧩'} {a.description || a.type} {STATUS_ICON[a.status] ?? '•'}
-              </Text>
+            {run.turnStart !== undefined && (
               <Text dimColor>
-                {a.type} · ⏱ {fmtTime((a.endTime ?? now) - a.startTime)}
+                {' '}⏱ {fmtTime((run.turnEnd ?? now) - run.turnStart)}
+                {isRunning && run.tool ? ` · 🔧 ${run.tool}` : ''}
               </Text>
-              {a.model && <Text color={c}>🧠 {modelLine(a.model, a.effort)}</Text>}
-              {isLive(a.status) && a.label !== '' && <Text>💬 {a.label}</Text>}
-              <Text color={c}>{bar(ratio)} {contextLine(a.tokenCount, a.contextWindowSize)}</Text>
-              <Text color="#fff59d">💰 {fmtUsd(a.usd)}</Text>
-            </Box>
-          )
-        })}
+            )}
+          </Text>
+          <Text wrap="truncate-end">
+            {s.tokens !== undefined && s.window ? (
+              <Text dimColor>{contextLine(s.tokens, s.window)} · </Text>
+            ) : null}
+            <Text color={Y}>💰 {fmtUsd(s.usd)}</Text>
+          </Text>
+        </Box>
+        {list.length > 0 && (
+          <Box flexDirection="column">
+            <Text bold color="#7efff5" wrap="truncate-end">
+              🛰️ {live} đang chạy{done ? ` · ✅ ${done} xong` : ''} · <Text color={Y}>💰 {fmtUsd(agentUsd)}</Text>
+            </Text>
+            {shown.map(a => {
+              const c = colorOf(a.id)
+              const model = a.model ? modelLine(a.model, a.effort) : ''
+              // One line per agent, a colored ▌ edge; the long live label goes last so truncation cuts it first.
+              return (
+                <Box flexDirection="column" marginLeft={a.depth * 2}>
+                  <Text wrap="truncate-end">
+                    <Text color={c}>▌ </Text>
+                    {isLive(a.status) ? '' : `${STATUS_ICON[a.status] ?? '•'} `}{TYPE_ICON[a.type] ?? '🧩'}{' '}
+                    <Text color={c} bold>{a.description || a.type}</Text>
+                    <Text dimColor>
+                      {' '}· ⏱ {fmtTime((a.endTime ?? now) - a.startTime)} · {fmtTok(a.tokenCount)}{model ? ` · ${model}` : ''}
+                      {isLive(a.status) && a.label !== '' && a.label !== a.description ? ` · 💬 ${a.label}` : ''}
+                    </Text>
+                  </Text>
+                </Box>
+              )
+            })}
+          </Box>
+        )}
       </Box>
     )
   })
